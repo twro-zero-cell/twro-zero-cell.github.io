@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="台服 RO 零號細胞查詢：掉落、詞條、缺料計算、附魔花費。玩家自製，非官方。">
 <meta name="color-scheme" content="light dark">
 <meta http-equiv="x-dns-prefetch-control" content="off">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
@@ -160,8 +161,8 @@ section[id],tr[id],article .block { scroll-margin-top:calc(var(--nav) + 6px) }
   position:relative; border:0; font-size:13px; line-height:18px; white-space:nowrap;
   min-height:0; height:22px; padding:0 7px; vertical-align:middle;
 }
-.badge::after { content:""; position:absolute; inset:50% 0 auto; height:40px; transform:translateY(-50%); background:transparent }
-.badge:hover { text-decoration:underline }
+button.badge::after { content:""; position:absolute; inset:50% 0 auto; height:40px; transform:translateY(-50%); background:transparent }
+button.badge:hover { text-decoration:underline }
 .reference,.check { color:var(--muted); background:var(--bg); border:1px solid var(--line) }
 .opinion { color:var(--on); background:var(--accent) }
 .opinion:hover { color:var(--accent) }
@@ -209,6 +210,7 @@ tbody tr:hover,tr:focus,.gems tr:focus-within { background:var(--soft) }
 [data-theme=dark] .swatch { border-color:#ffffff80 }
 .material-row { position:relative; border-top:1px solid var(--line); display:grid; grid-template-columns:minmax(210px,32%) 76px 1fr; align-items:center; gap:6px; padding:10px 4px; font-size:15px }
 .material-row .item::after { content:""; position:absolute; inset:0 }
+.material-row .badge { z-index:1 }
 .material-row strong { font-size:16px }
 .material-row .item,.mode .item { white-space:normal }
 #sheet {
@@ -520,6 +522,8 @@ function recipeGraph(recipes) {
   return { byOutput, order: [...done].reverse() }
 }
 
+const needsCheck = item => item?.status === 'reference' || item?.status === 'disputed'
+
 function calculate(data, targets, stock = {}, modes = {}) {
   const { byOutput, order } = recipeGraph(data.recipes)
   const demand = new Map(), products = new Map()
@@ -551,16 +555,16 @@ function calculate(data, targets, stock = {}, modes = {}) {
     const times = Math.ceil(need / recipe.outputQty)
     steps.push({ id, times, fee: times * recipe.zeny, recipe })
     fee += times * recipe.zeny
-    if (['reference', 'disputed'].includes(recipe.status)) warnings.push({ id, recipe })
+    if (needsCheck(recipe)) warnings.push({ id, recipe })
     for (const { itemId, qty } of recipe.inputs) demand.set(itemId, (demand.get(itemId) ?? 0) + qty * times)
   }
   return { rows, final, steps: steps.reverse(), fee, warnings }
 }
 
-return { quantity, recipeGraph, calculate }
+return { quantity, recipeGraph, needsCheck, calculate }
 })();
 const module4 = (() => {
-const { recipeGraph } = module3
+const { recipeGraph, needsCheck } = module3
 
 const validPrice = n => Number.isInteger(n) && n >= 0 && n <= 1e10
 const canBuy = (d, id) => Object.hasOwn(d.baseWeapons, id) ||
@@ -603,14 +607,16 @@ function priceBook(d, prices) {
     const recipe = byOutput.get(id)
     if (!recipe) return
     const missing = new Set(), excluded = []
+    const warnings = needsCheck(recipe) ? [{ id, recipe }] : []
     let sum = recipe.zeny
     for (const { itemId, qty } of recipe.inputs) {
       const part = value(itemId)
+      if (part.warnings) warnings.push(...part.warnings)
       for (const key of part.missing) missing.add(key)
       for (const x of part.excluded) excluded.push({ id:x.id, need:x.need * qty / recipe.outputQty })
       if (part.price != null) sum += qty * part.price
     }
-    return { price:missing.size ? undefined : sum / recipe.outputQty, missing:[...missing], excluded,
+    return { price:missing.size ? undefined : sum / recipe.outputQty, missing:[...missing], excluded, warnings,
       method:id === 'coin' ? '用魔力戒指換' : '用自己合的成本算' }
   }
   return { byOutput, value, craft }
@@ -620,24 +626,26 @@ function priceBook(d, prices) {
 function priceBreakdown(d, rows, prices, average = false, book = priceBook(d, prices)) {
   const zero = average ? 0 : 0n
   let materials = zero, filled = false
-  const missing = new Set(), excluded = []
+  const missing = new Set(), excluded = [], warnings = []
   const lines = rows.map(row => {
     const { id, need } = row
     const tradable = canBuy(d, id)
-    const { price, method, missing:keys, excluded:extra } = book.value(id)
+    const { price, method, missing:keys, excluded:extra, warnings:sources } = book.value(id)
     if (need) {
       for (const key of keys) missing.add(key)
       for (const x of extra) excluded.push({ id:x.id, need:x.need * need })
     }
     let subtotal
     if (price != null) {
+      // 整列有計價才採用這條路徑的來源。原料填 0 也算有填。
+      if (need && sources) warnings.push(...sources)
       filled = true
       subtotal = average ? need * price : BigInt(need) * BigInt(price)
       materials += subtotal
     } else if (!need) subtotal = zero
     return { ...row, tradable, price, method, subtotal }
   })
-  return { lines, materials, filled, missing:[...missing], excluded }
+  return { lines, materials, filled, missing:[...missing], excluded, warnings }
 }
 
 return { validPrice, canBuy, parsePrice, priceBook, priceBreakdown }
@@ -698,12 +706,15 @@ function searchIndex(d, index) {
   for (const slot of [d.enchants.slot2, d.enchants.slot3]) {
     for (const [id, g] of Object.entries(slot.options)) add('寶石', g, '#/enchant/' + id)
   }
+  function effects(item, href, texts) {
+    rows.push({ group: '裝備效果', name: item.name, href, keys: texts.map(normalize), texts })
+  }
   for (const [id, item] of [...Object.entries(d.weapons), ...Object.entries(d.crowns)]) {
     const texts = [...item.effects, ...item.grades].map(x => x.text).concat(item.pair?.text ?? [])
     for (const set of Object.values(d.sets)) if (set.crownId === id || set.weaponIds.includes(id)) texts.push(...set.text)
-    rows.push({ group: '裝備效果', name: item.name, href: `#/gear/class/${index.owners.get(id)[0]}/effects`,
-      keys: texts.map(normalize), texts })
+    effects(item, `#/gear/class/${index.owners.get(id)[0]}/effects`, texts)
   }
+  for (const w of Object.values(d.riftWeapons)) effects(w, '#/gear/base/' + w.baseWeaponId, w.text)
   return rows
 }
 
@@ -847,6 +858,14 @@ const colors = { 藍: 'blue', 黃: 'yellow', 綠: 'green', 黑: 'black', blue: '
 function badge(item) {
   return `<button class="badge ${h(item.status)}" data-source="${h(item.sourceId)}" aria-expanded="false">${h(status[item.status])}</button>`
 }
+function recipeNotice(d, ...groups) {
+  const sources = new Map()
+  for (const group of groups) for (const { id, recipe } of group) sources.set(id, recipe)
+  if (!sources.size) return ''
+  const rows = join([...sources], ([id, recipe]) =>
+    `<div>${badge(recipe)} ${h(nameOf(d, id))}${recipe.note ? '・' + h(recipe.note) : ''}</div>`)
+  return `<div class="notice">以下配方和兌換請先核對 NPC。${rows}</div>`
+}
 function dropBadge(r) {
   return r.twListed ? badge({ sourceId: 'tw_db', status: 'confirmed' }) : badge(r)
 }
@@ -921,12 +940,16 @@ function gemEffect(g, level) {
   })
 }
 function footer(d) {
-  return `<div class="frame"><strong>資料日期　${h(d.dataVersion)}</strong><div class="duo">
+  const label = key => `<span class="badge ${key}">${status[key]}</span>`
+  return `<div class="frame">
+    <p>玩家自製，非官方網站。數值請以遊戲內為準。</p>
+    <p>${label('confirmed')}＝台服資料；${label('reference')}＝目前只有韓服資料，台服可能不同；${label('disputed')}＝來源說法不一。</p>
+    <strong>資料日期　${h(d.dataVersion)}</strong><div class="duo">
     <div><h3>還不知道的</h3><ul>${join(d.unknowns, x => `<li>${h(x)}</li>`)}</ul></div>
     <div><h3>資料來源</h3><ul>${join(Object.values(d.sources), s => `<li>${sourceLink(s)}</li>`)}</ul></div></div></div>`
 }
 
-return { saveWarning, priceText, extras, fillButtons, pricePanel, badge, dropBadge, waveNote, sourceLink, notes, link, itemLink, mapLink, lines, items, table, select, jobSelect, tabs, panel, subnav, section, recipeView, craftRules, gemEffect, footer }
+return { saveWarning, priceText, extras, fillButtons, pricePanel, badge, recipeNotice, dropBadge, waveNote, sourceLink, notes, link, itemLink, mapLink, lines, items, table, select, jobSelect, tabs, panel, subnav, section, recipeView, craftRules, gemEffect, footer }
 })();
 const module9 = (() => {
 const { h, join, grades, num, range } = module2
@@ -1086,6 +1109,7 @@ return { gearDefaults, effects, gearView }
 })();
 const module10 = (() => {
 const { h, join, num, boxPct } = module2
+const { needsCheck } = module3
 const { groupBy, groupRows, boxOdds } = module1
 const { badge, link, mapLink, itemLink, notes, table, section, recipeView } = module8
 
@@ -1097,8 +1121,11 @@ function materialsView(d) {
   return `<div class="layout catalog"><aside class="sidebar"><h2>材料分類</h2>${join(groups, ([name, rows], i) =>
     `<button data-jump="category-${i}">${h(name)} <small>${rows.length}</small></button>`)}</aside>
     <article><h1>材料</h1>${join(groups, ([name, rows], i) => section('category-' + i, name,
-      join(rows, ([id, m]) => `<div class="material-row"><strong>${itemLink(d, id)}</strong><small>${trade(m)}</small>
-        <div>${h(m.obtain[0]?.text ?? missing)}</div></div>`)))}</article></div>`
+      join(rows, ([id, m]) => {
+        const first = m.obtain[0]
+        return `<div class="material-row"><strong>${itemLink(d, id)}</strong><small>${trade(m)}</small>
+          <div>${h(first?.text ?? missing)}${needsCheck(first) ? ' ' + badge(first) : ''}</div></div>`
+      })))}</article></div>`
 }
 
 function usage(d, ix, id) {
@@ -1228,7 +1255,7 @@ const { h, join, num, money, nameOf } = module2
 const { calculate } = module3
 const { riftFor } = module1
 const { canBuy, priceBreakdown } = module4
-const { badge, itemLink, jobSelect, table, section, craftRules, pricePanel, saveWarning } = module8
+const { recipeNotice, itemLink, jobSelect, table, section, craftRules, pricePanel, saveWarning } = module8
 
 function newCalc() {
   return { weapon: true, crown: true, rift: false, wCount: 1, cCount: 1, stock: {}, modes: {} }
@@ -1270,7 +1297,7 @@ function shoppingList(d, job, s, prices = {}) {
     '製作與合成', ...result.steps.map(x => nameOf(d, x.id) + ' × ' + num(x.times)),
     ...totals(cost, result.fee).map(([label, n]) => label + ' ' + num(n) + ' z'),
     cost.filled && cost.missing.length ? '單價未填：' + cost.missing.map(id => nameOf(d, id)).join('、') : '',
-    result.warnings.length ? '含韓服參考或有疑義的配方，請先核對 NPC。' : ''
+    result.warnings.length || cost.warnings.length ? '含韓服參考或有疑義的配方或兌換，請先核對 NPC。' : ''
   ].filter(Boolean).join('\n')
 }
 function amountInput(key, label, value, disabled = false) {
@@ -1311,11 +1338,10 @@ function calcView(d, job, s = newCalc(), open = { stock: true, modes: true }, pr
   }), 'numbers')
   const crafting = table(['製作順序', '次數', '手續費（z）'], steps.map(x => [
     itemLink(d, x.id), num(x.times), num(x.fee)]), 'numbers')
-  const alert = join(warnings, ({ id, recipe }) => `<div>${badge(recipe)} ${h(nameOf(d, id))}${recipe.note ? '・' + h(recipe.note) : ''}</div>`)
   return `<h1>缺料計算</h1><div class="block targets">${jobSelect(d, job)}
     <div>${target(d, s, 'weapon', 'wCount', '武器', weapon.id, options)}${target(d, s, 'crown', 'cCount', '頭飾', c.crownId)}</div>
     <small>各 0～99 件。${s.weapon && requirement ? '底武需' + h(requirement) + '。' : ''}
-      ${isRift && s.weapon ? '<br>' + h(d.riftRules[1].text) : ''}<br>資料只存在這台電腦的這個瀏覽器。</small></div>
+      ${isRift && s.weapon ? '<br>' + h(d.riftRules[1].text) : ''}<br>資料只存在你現在用的瀏覽器，不會上傳。</small></div>
     ${saveWarning}
     <div id="input-error" role="alert"></div><div class="calculator">
     <div id="results">${section('prepare', '最後要準備的材料', (steps.length ? preparation : '<p>請勾選裝備並填入數量。</p>') +
@@ -1327,7 +1353,7 @@ function calcView(d, job, s = newCalc(), open = { stock: true, modes: true }, pr
         '<p>填寫材料單價後，就能算出材料費和合計。</p>' : ''}
       ${join(cost.excluded, x => `<p>${h(nameOf(d, x.id))} × ${num(x.need)} 不能買賣，沒有算進去。</p>`)}
       <p>只計入還缺且已填單價的材料和手續費，不含精煉、附魔、入場。不能買賣的材料按合成或兌換成本算。</p>
-      ${alert ? `<div class="notice">以下配方請先核對 NPC。${alert}</div>` : ''}`)}</div>
+      ${recipeNotice(d, warnings, cost.warnings)}`)}</div>
     <div class="calc-panels">
       <details class="block" id="stock-panel"${open.stock ? ' open' : ''}><summary>我手上有</summary>
         <p class="note">空白當作 0。切換取得方式會保留已填的數字。</p>
@@ -1481,6 +1507,8 @@ function enchantCosts(d, s, prices = {}, modes = {}, guarantees = []) {
   const pricePlan = plan => cost(plan.zeny, Object.entries(plan.items).map(([id, need]) => ({ id, need })))
   const head = calculate(d, { '*crown':1 }, {}, modes)
   const crown = cost(head.fee, head.final)
+  // 頭飾本身已有來源標籤，另外列出做頭飾用到的材料配方。
+  crown.warnings.push(...head.warnings.filter(x => x.id !== '*crown'))
   const draw = draws(e, s)
   const random = pricePlan(draw)
   const first = s.stats.length ? pricePlan(drawCost(e, 1 / draw.p4, 0, 1 / draw.p4 - 1)) : null
@@ -1504,7 +1532,7 @@ const module13 = (() => {
 const { h, join, num, pct, range, meanText, money, nameOf } = module2
 const { estimate, reachable, comparisons, risk, enchantCosts } = module14
 const { enchantSections } = module5
-const { items, itemLink, table, badge, notes, select, gemEffect, subnav, section, pricePanel, saveWarning, extras, fillButtons } = module8
+const { items, itemLink, table, badge, notes, select, gemEffect, subnav, section, pricePanel, saveWarning, extras, fillButtons, recipeNotice } = module8
 
 function newEnchant() {
   return { start: 1, goal: 8, protect6: false, protect7: false, level3: 3, level2: 10, tag3: '全部', tag2: '全部',
@@ -1637,6 +1665,7 @@ function totalView(d, s, on, costs, invalid) {
     <p class="note">做 1 頂，不扣持有數。以下為平均值，實際可能更多或更少。</p>
     ${invalid ? '<p role="alert">請先修正材料單價。</p>' : ''}${parts}
     ${goal.missing.length && !invalid ? `<details id="missing-prices"><summary>缺 ${goal.missing.length} 種單價</summary><div class="flow">${fillButtons(d, goal.missing)}</div></details>` : ''}
+    ${invalid ? '' : recipeNotice(d, crown.warnings, random.warnings, pick.warnings, goal.upgrade.warnings)}
     ${disputed(goal.disputed)}
     <details id="all-levels"><summary>第 2 格各等級</summary>
       <p class="note">升級費從 Lv.1 累計，平均總計含做頭飾、抽附魔與選 Lv.1。</p>
